@@ -42,10 +42,8 @@ def jpeg_dimensions(data: bytes) -> tuple[int, int]:
     raise AssertionError("no SOF0/SOF2 marker found")
 
 
-def main() -> None:
-    src = Path(__file__).resolve().parent / "entry.jpg"
-    assert src.is_file(), f"entry.jpg not found beside main.py: {src}"
-    data = src.read_bytes()
+def verify_entry(data: bytes) -> tuple[int, int, str]:
+    """Check size, JPEG magic, dimensions and sha256; return w, h, digest."""
     assert 0 < len(data) <= MAX_BYTES, f"size {len(data)} exceeds {MAX_BYTES}"
     assert data[:2] == b"\xff\xd8", "not a JPEG (bad start magic)"
     assert data[-2:] == b"\xff\xd9", "not a whole JPEG (bad end magic)"
@@ -55,15 +53,27 @@ def main() -> None:
     )
     digest = hashlib.sha256(data).hexdigest()
     assert digest == EXPECTED_SHA256, f"sha256 {digest} != {EXPECTED_SHA256}"
+    return width, height, digest
+
+
+def main() -> None:
+    src = Path(__file__).resolve().parent / "entry.jpg"
+    assert src.is_file(), f"entry.jpg not found beside main.py: {src}"
+    data = src.read_bytes()
+    width, height, digest = verify_entry(data)
 
     out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/output")
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "entry.png"
-    out_path.write_bytes(data)
+    # Write via a sibling temp file then replace, so a crashed run never
+    # leaves a truncated entry.png for the grader to read.
+    tmp_path = out_dir / "entry.png.tmp"
+    tmp_path.write_bytes(data)
+    tmp_path.replace(out_path)
 
     written = out_path.read_bytes()
     assert len(written) == len(data), "written size mismatch"
-    assert hashlib.sha256(written).hexdigest() == EXPECTED_SHA256, "written sha256 mismatch"
+    verify_entry(written)
     print(f"wrote {out_path} ({len(written)} bytes, {width}x{height}, sha256 {digest})")
 
 
