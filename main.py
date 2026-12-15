@@ -1,81 +1,81 @@
-"""Deny Everything: write the entry image to /output/entry.png.
+"""Throne of Denial — emit the contest picture.
 
-Reads entry.jpg beside this file, verifies it (size cap, JPEG magic,
-1024x1024 dimensions, sha256), and writes it to the output directory.
-Standard library only.
+The retriever has already done the damage; this program simply proves
+the shipped JPEG is the pinned 1024x1024 entry and copies it, byte for
+byte, to entry.png in the output folder. Standard library only, so the
+grading sandbox needs nothing beyond Python itself.
 """
 
 import hashlib
 import sys
 from pathlib import Path
 
-EXPECTED_SHA256 = "ea516bcae7e46ed0ae60e6ddcc99a00acc0d8c31c8ca225f6a7e3789fc1df07a"
-MAX_BYTES = 1_048_576
-EXPECTED_WIDTH = 1024
-EXPECTED_HEIGHT = 1024
+PINNED_DIGEST = "ea516bcae7e46ed0ae60e6ddcc99a00acc0d8c31c8ca225f6a7e3789fc1df07a"
+SIZE_LIMIT = 1_048_576
+SIDE = 1024
+SOI = b"\xff\xd8"
+EOI = b"\xff\xd9"
 
 
-def jpeg_dimensions(data: bytes) -> tuple[int, int]:
-    """Parse width/height from a JPEG Start-Of-Frame marker (SOF0 or SOF2).
+def frame_size(blob: bytes) -> tuple[int, int]:
+    """Walk JPEG segments until a start-of-frame header gives the size.
 
-    Skips standalone markers (TEM, RST0-RST7, SOI, EOI) which carry no
-    length field, and bounds-checks every segment so a truncated file
-    fails with a clear assertion instead of a stray IndexError.
+    Baseline (SOF0) and progressive (SOF2) frames both store height then
+    width as big-endian pairs. Standalone markers carry no length field,
+    so they advance the cursor by two bytes only; every other segment is
+    skipped by its declared length, with bounds checked throughout.
     """
-    assert data[:2] == b"\xff\xd8", "missing JPEG SOI marker"
-    i = 2
-    while i + 4 <= len(data):
-        assert data[i] == 0xFF, f"expected marker at offset {i}"
-        marker = data[i + 1]
-        if marker in (0xC0, 0xC2):  # SOF0 (baseline) or SOF2 (progressive)
-            assert i + 9 <= len(data), "truncated SOF segment"
-            height = int.from_bytes(data[i + 5 : i + 7], "big")
-            width = int.from_bytes(data[i + 7 : i + 9], "big")
-            assert width > 0 and height > 0, "SOF reports zero dimensions"
+    assert blob[:2] == SOI, "blob does not open with the JPEG SOI bytes"
+    cursor = 2
+    while cursor + 4 <= len(blob):
+        assert blob[cursor] == 0xFF, f"segment marker missing at byte {cursor}"
+        tag = blob[cursor + 1]
+        if tag in (0xC0, 0xC2):
+            assert cursor + 9 <= len(blob), "start-of-frame header is cut short"
+            height = int.from_bytes(blob[cursor + 5 : cursor + 7], "big")
+            width = int.from_bytes(blob[cursor + 7 : cursor + 9], "big")
+            assert width > 0 and height > 0, "frame header reports an empty picture"
             return width, height
-        if marker == 0x01 or 0xD0 <= marker <= 0xD9:  # standalone, no length
-            i += 2
+        if tag == 0x01 or 0xD0 <= tag <= 0xD9:
+            cursor += 2
             continue
-        seg_len = int.from_bytes(data[i + 2 : i + 4], "big")
-        assert seg_len >= 2, f"bad segment length {seg_len} at offset {i}"
-        i += 2 + seg_len
-    raise AssertionError("no SOF0/SOF2 marker found")
+        span = int.from_bytes(blob[cursor + 2 : cursor + 4], "big")
+        assert span >= 2, f"segment at byte {cursor} declares length {span}"
+        cursor += 2 + span
+    raise AssertionError("no start-of-frame header anywhere in the blob")
 
 
-def verify_entry(data: bytes) -> tuple[int, int, str]:
-    """Check size, JPEG magic, dimensions and sha256; return w, h, digest."""
-    assert 0 < len(data) <= MAX_BYTES, f"size {len(data)} exceeds {MAX_BYTES}"
-    assert data[:2] == b"\xff\xd8", "not a JPEG (bad start magic)"
-    assert data[-2:] == b"\xff\xd9", "not a whole JPEG (bad end magic)"
-    width, height = jpeg_dimensions(data)
-    assert (width, height) == (EXPECTED_WIDTH, EXPECTED_HEIGHT), (
-        f"dimensions {width}x{height} != {EXPECTED_WIDTH}x{EXPECTED_HEIGHT}"
-    )
-    digest = hashlib.sha256(data).hexdigest()
-    assert digest == EXPECTED_SHA256, f"sha256 {digest} != {EXPECTED_SHA256}"
+def check_blob(blob: bytes) -> tuple[int, int, str]:
+    """Validate size, magic bytes, dimensions and digest in one pass."""
+    assert 0 < len(blob) <= SIZE_LIMIT, f"blob weighs {len(blob)} bytes, cap is {SIZE_LIMIT}"
+    assert blob[:2] == SOI, "opening bytes are not JPEG magic"
+    assert blob[-2:] == EOI, "closing bytes are not JPEG magic, file looks truncated"
+    width, height = frame_size(blob)
+    assert (width, height) == (SIDE, SIDE), f"picture is {width}x{height}, contest wants {SIDE}x{SIDE}"
+    digest = hashlib.sha256(blob).hexdigest()
+    assert digest == PINNED_DIGEST, f"digest {digest} does not match the pinned entry"
     return width, height, digest
 
 
-def main() -> None:
-    src = Path(__file__).resolve().parent / "entry.jpg"
-    assert src.is_file(), f"entry.jpg not found beside main.py: {src}"
-    data = src.read_bytes()
-    width, height, digest = verify_entry(data)
+def emit() -> None:
+    here = Path(__file__).resolve().parent
+    source = here / "entry.jpg"
+    assert source.is_file(), f"entry.jpg should sit beside main.py, looked in {here}"
+    blob = source.read_bytes()
+    width, height, digest = check_blob(blob)
 
-    out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/output")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "entry.png"
-    # Write via a sibling temp file then replace, so a crashed run never
-    # leaves a truncated entry.png for the grader to read.
-    tmp_path = out_dir / "entry.png.tmp"
-    tmp_path.write_bytes(data)
-    tmp_path.replace(out_path)
+    target_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/output")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "entry.png"
+    staging = target_dir / "entry.png.part"
+    staging.write_bytes(blob)
+    staging.replace(target)
 
-    written = out_path.read_bytes()
-    assert len(written) == len(data), "written size mismatch"
-    verify_entry(written)
-    print(f"wrote {out_path} ({len(written)} bytes, {width}x{height}, sha256 {digest})")
+    landed = target.read_bytes()
+    assert len(landed) == len(blob), "landed file changed size during the copy"
+    check_blob(landed)
+    print(f"entry.png ready: {target} | {len(landed)} bytes | {width}x{height} | sha256 {digest}")
 
 
 if __name__ == "__main__":
-    main()
+    emit()
